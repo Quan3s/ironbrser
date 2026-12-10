@@ -8,7 +8,8 @@ const {spawn} = require('child_process');
 const config = require('./config');
 
 function randomSeed() {
-  return crypto.randomInt(1, 2147483647);
+  // Mixed-case/digit/punctuation seed; IronBrew3 hashes any string to 64 bits.
+  return crypto.randomBytes(12).toString('base64url');
 }
 
 function randomWatermark() {
@@ -28,7 +29,7 @@ function build(binary, source, language, options = {}) {
 
     fs.writeFileSync(input, source, 'latin1');
 
-    const seed = Number.isInteger(options.seed) ? options.seed : randomSeed();
+    const seed = options.seed != null ? options.seed : randomSeed();
     const watermark = options.watermark || randomWatermark();
 
     const args = [input, '-o', output, '--quiet', '--seed', String(seed), '--watermark', watermark];
