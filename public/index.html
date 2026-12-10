@@ -1,0 +1,230 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ironbrser - IronBrew3 build server</title>
+  <style>
+    :root { color-scheme: dark; }
+    body { margin: 0; font-family: ui-sans-serif, system-ui, sans-serif; background: #101014; color: #e6e6ea; }
+    header { padding: 18px 24px; border-bottom: 1px solid #2a2a33; display: flex; gap: 12px; align-items: center; }
+    header h1 { font-size: 18px; margin: 0; }
+    main { padding: 24px; display: grid; gap: 24px; max-width: 1100px; }
+    section { background: #17171d; border: 1px solid #2a2a33; border-radius: 10px; padding: 16px; }
+    h2 { font-size: 15px; margin: 0 0 12px; color: #b9b9c6; }
+    input, select, textarea, button { font: inherit; background: #101014; color: #e6e6ea; border: 1px solid #33333f; border-radius: 6px; padding: 8px 10px; }
+    textarea { width: 100%; box-sizing: border-box; min-height: 120px; resize: vertical; }
+    button { cursor: pointer; background: #242432; }
+    button:hover { background: #2e2e40; }
+    button.danger { border-color: #5a2630; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #242430; vertical-align: top; }
+    code, .mono { font-family: ui-monospace, monospace; font-size: 12px; word-break: break-all; }
+    .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+    .row > label { display: flex; gap: 6px; align-items: center; font-size: 13px; color: #b9b9c6; }
+    .muted { color: #8b8b9a; font-size: 12px; }
+    #status { min-height: 20px; font-size: 13px; color: #8fe3a7; }
+  </style>
+</head>
+<body>
+<header>
+  <h1>ironbrser</h1>
+  <span class="muted">IronBrew3 build server</span>
+</header>
+
+<main>
+  <section>
+    <h2>Admin token</h2>
+    <div class="row">
+      <input id="adminToken" type="password" placeholder="ADMIN_TOKEN" style="min-width: 320px">
+      <button onclick="saveToken()">Lưu</button>
+      <span class="muted">Lưu trong localStorage của trình duyệt.</span>
+    </div>
+    <div id="status"></div>
+  </section>
+
+  <section>
+    <h2>Tạo license key</h2>
+    <div class="row">
+      <input id="keyName" placeholder="Tên khách hàng">
+      <input id="keyMaxBuilds" type="number" placeholder="Max builds" value="100" style="width: 120px">
+      <input id="keyDays" type="number" placeholder="Hết hạn sau (ngày, 0 = không)">
+      <button onclick="createKey()">Tạo key</button>
+    </div>
+  </section>
+
+  <section>
+    <h2>Keys</h2>
+    <table>
+      <thead><tr><th>Key</th><th>Tên</th><th>Builds</th><th>Hết hạn</th><th>Trạng thái</th><th></th></tr></thead>
+      <tbody id="keysBody"></tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2>Build script</h2>
+    <div class="row" style="margin-bottom: 10px">
+      <input id="buildKey" placeholder="License key" style="min-width: 260px">
+      <select id="buildLanguage">
+        <option value="lua">Lua 5.1</option>
+        <option value="luau">Luau</option>
+      </select>
+      <label><input id="optLayers" type="number" value="1" min="1" max="3" style="width: 60px"> VM layers</label>
+      <label><input id="optCheckpoints" type="number" value="1" min="1" max="8" style="width: 60px"> checkpoints</label>
+      <label><input id="optCompressOutput" type="checkbox"> nén output</label>
+    </div>
+    <textarea id="buildSource" placeholder="-- source Lua/Luau"></textarea>
+    <div class="row" style="margin-top: 10px">
+      <button onclick="doBuild()">Obfuscate</button>
+    </div>
+    <h2 style="margin-top: 16px">Loader trả về</h2>
+    <textarea id="buildLoader" readonly placeholder="Loader sẽ hiện ở đây"></textarea>
+  </section>
+
+  <section>
+    <h2>Builds</h2>
+    <table>
+      <thead><tr><th>ID</th><th>Key</th><th>Kích thước</th><th>Watermark</th><th>Trạng thái</th><th></th></tr></thead>
+      <tbody id="buildsBody"></tbody>
+    </table>
+  </section>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const tokenInput = $('adminToken');
+tokenInput.value = localStorage.getItem('ironbrser-admin') || '';
+
+function saveToken() {
+  localStorage.setItem('ironbrser-admin', tokenInput.value);
+  status('Đã lưu admin token');
+  refresh();
+}
+
+function status(message, error) {
+  const el = $('status');
+  el.textContent = message;
+  el.style.color = error ? '#ff8b8b' : '#8fe3a7';
+}
+
+async function api(path, options = {}) {
+  const response = await fetch(path, {
+    ...options,
+    headers: {
+      'content-type': 'application/json',
+      'x-admin-token': tokenInput.value,
+      ...(options.headers || {})
+    }
+  });
+  const text = await response.text();
+  let body;
+  try { body = JSON.parse(text); } catch { body = {error: text}; }
+  if (!response.ok) throw new Error(body.error || ('HTTP ' + response.status));
+  return body;
+}
+
+async function refresh() {
+  if (!tokenInput.value) return;
+  try {
+    const [{keys}, {builds}] = await Promise.all([api('/api/keys'), api('/api/builds')]);
+    renderKeys(keys);
+    renderBuilds(builds);
+  } catch (error) {
+    status(error.message, true);
+  }
+}
+
+function renderKeys(keys) {
+  $('keysBody').innerHTML = keys.map(k => `
+    <tr>
+      <td class="mono">${k.key}</td>
+      <td>${escapeHtml(k.name)}</td>
+      <td>${k.buildCount}${k.maxBuilds != null ? ' / ' + k.maxBuilds : ''}</td>
+      <td>${k.expiresAt ? new Date(k.expiresAt).toLocaleString() : '-'}</td>
+      <td>${k.enabled ? 'active' : 'disabled'}</td>
+      <td><button class="danger" onclick="revokeKey('${k.key}')">Xoá</button></td>
+    </tr>`).join('');
+}
+
+function renderBuilds(builds) {
+  $('buildsBody').innerHTML = builds.map(b => `
+    <tr>
+      <td class="mono">${b.id}</td>
+      <td class="mono">${b.key || '-'}</td>
+      <td>${b.totalBytes} (head ${b.headBytes} / tail ${b.tailBytes})</td>
+      <td class="mono">${escapeHtml(b.watermark || '')}</td>
+      <td>${b.enabled ? 'active' : 'disabled'}</td>
+      <td>
+        <button onclick="toggleBuild('${b.id}', ${b.enabled ? 'false' : 'true'})">${b.enabled ? 'Disable' : 'Enable'}</button>
+        <button class="danger" onclick="deleteBuild('${b.id}')">Xoá</button>
+      </td>
+    </tr>`).join('');
+}
+
+function escapeHtml(value) {
+  return String(value).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+async function createKey() {
+  try {
+    const result = await api('/api/keys', {
+      method: 'POST',
+      body: JSON.stringify({
+        name: $('keyName').value || 'unnamed',
+        maxBuilds: Number($('keyMaxBuilds').value || 100),
+        expiresAt: Number($('keyDays').value) > 0
+          ? new Date(Date.now() + Number($('keyDays').value) * 86400000).toISOString()
+          : null
+      })
+    });
+    $('buildKey').value = result.key.key;
+    status('Đã tạo key ' + result.key.key);
+    refresh();
+  } catch (error) { status(error.message, true); }
+}
+
+async function revokeKey(key) {
+  if (!confirm('Xoá key và toàn bộ build của nó?')) return;
+  try { await api('/api/keys/' + encodeURIComponent(key), {method: 'DELETE'}); status('Đã xoá'); refresh(); }
+  catch (error) { status(error.message, true); }
+}
+
+async function toggleBuild(id, enabled) {
+  try {
+    await api(`/api/builds/${id}/${enabled ? 'enable' : 'disable'}`, {method: 'POST'});
+    status(enabled ? 'Đã enable' : 'Đã disable (kill switch)');
+    refresh();
+  } catch (error) { status(error.message, true); }
+}
+
+async function deleteBuild(id) {
+  if (!confirm('Xoá build này?')) return;
+  try { await api('/api/builds/' + id, {method: 'DELETE'}); status('Đã xoá'); refresh(); }
+  catch (error) { status(error.message, true); }
+}
+
+async function doBuild() {
+  try {
+    const result = await api('/api/build', {
+      method: 'POST',
+      body: JSON.stringify({
+        source: $('buildSource').value,
+        language: $('buildLanguage').value,
+        key: $('buildKey').value,
+        options: {
+          vmLayers: Number($('optLayers').value || 1),
+          integrityCheckpoints: Number($('optCheckpoints').value || 1),
+          compressOutput: $('optCompressOutput').checked
+        }
+      })
+    });
+    $('buildLoader').value = result.loader;
+    status(`Đã build ${result.buildId} (seed ${result.seed}, ${result.sizes.total} bytes)`);
+    refresh();
+  } catch (error) { status(error.message, true); }
+}
+
+refresh();
+</script>
+</body>
+</html>
