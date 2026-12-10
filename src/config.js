@@ -33,5 +33,10 @@ module.exports = {
   maxBuildsPerKey: int(process.env.MAX_BUILDS_PER_KEY, 100),
   buildTimeoutMs: int(process.env.BUILD_TIMEOUT_MS, 180000),
   maxSourceBytes: int(process.env.MAX_SOURCE_BYTES, 1024 * 1024),
-  defaultKeyDays: int(process.env.DEFAULT_KEY_DAYS, 0)
+  defaultKeyDays: int(process.env.DEFAULT_KEY_DAYS, 0),
+
+  // Server-held payload protocol.
+  chunkCount: Math.max(1, int(process.env.CHUNK_COUNT, 4)),
+  chunkReplays: Math.max(1, int(process.env.CHUNK_REPLAYS, 2)),
+  powBits: Math.max(0, int(process.env.POW_BITS, 10))
 };

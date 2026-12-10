@@ -18,16 +18,48 @@ function escapeLuaString(value) {
 }
 
 /**
- * Builds the Lua loader shipped to the client. Only the first half of the
- * obfuscated VM is embedded; the rest is fetched from the server at runtime,
- * so an offline dump of the loader is not enough to run or analyse the script.
+ * Builds the Lua loader shipped to the client. The loader contains only the
+ * head of the obfuscated VM; the remaining chunks are fetched one by one from
+ * the server using a chain of server-derived tokens, with an optional
+ * proof-of-work per chunk. An offline dump of the loader is not enough.
  */
-function buildLoader({head, buildId, accessToken, baseUrl}) {
-  const url = `${baseUrl}/api/payload/${buildId}?token=${accessToken}`;
-
+function buildLoader({head, buildId, baseUrl, initialToken, powBits}) {
   return `-- IronBrew3 server loader
 local head = ${escapeLuaString(head)}
-local url = ${escapeLuaString(url)}
+local base = ${escapeLuaString(baseUrl)}
+local id = ${escapeLuaString(buildId)}
+local token = ${escapeLuaString(initialToken)}
+
+local function checksum(s)
+  local a, b = 1, 0
+  for i = 1, #s do
+    a = (a + string.byte(s, i)) % 65521
+    b = (b + a) % 65521
+  end
+  return b * 65536 + a
+end
+
+local function powHash(s)
+  local h = 0
+  for i = 1, #s do h = (h * 131 + string.byte(s, i)) % 2147483648 end
+  return h
+end
+
+local function solve(token)
+  if ${powBits} <= 0 then return 0 end
+  local mod = 2 ^ ${powBits}
+  local nonce = 0
+  while powHash(token .. ":" .. nonce) % mod ~= 0 do nonce = nonce + 1 end
+  return nonce
+end
+
+local compile = loadstring or load
+if debug and debug.getinfo then
+  local info = debug.getinfo(compile, "S")
+  if info and info.what ~= "C" then error("bad environment") end
+  if debug.gethook and debug.gethook() then error("bad environment") end
+end
+
 local http
 if game and game.HttpGet then
   http = function(u) return game:HttpGet(u) end
@@ -42,10 +74,22 @@ elseif syn and syn.request then
 else
   error("no HTTP function available")
 end
-local tail = http(url)
-if type(tail) ~= "string" or #tail == 0 then error("empty payload") end
-local code = head .. tail
-local compile = loadstring or load
+
+local h = checksum(head)
+local parts = {head}
+
+while true do
+  local nonce = solve(token)
+  local url = base .. "/api/payload/" .. id .. "?token=" .. token .. "&h=" .. h .. "&n=" .. nonce
+  local body = http(url)
+  local nextToken, done, chunk = string.match(body, "^([^\\n]*)\\n([01])\\n(.*)$")
+  if not nextToken then error("bad payload response") end
+  parts[#parts + 1] = chunk
+  if done == "1" then break end
+  token = nextToken
+end
+
+local code = table.concat(parts)
 local chunk, err = compile(code)
 if not chunk then error("payload error: " .. tostring(err)) end
 return chunk()

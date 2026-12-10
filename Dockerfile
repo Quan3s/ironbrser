@@ -1,4 +1,4 @@
-FROM node:20-bookworm-slim
+FROM node:24-bookworm-slim
 
 # IronBrew3 needs a Lua 5.1 compiler and LuaJIT at obfuscation time.
 RUN apt-get update \

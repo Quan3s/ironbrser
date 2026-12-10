@@ -28,18 +28,20 @@ async function github(pathname, options = {}) {
   return response.status === 204 ? null : response.json();
 }
 
-async function createPayloadGist(id, content) {
-  const filename = `${id}.lua`;
+async function createPayloadGist(id, files) {
+  const body = {};
+  for (const [name, content] of Object.entries(files)) body[name] = {content};
+
   const gist = await github('/gists', {
     method: 'POST',
     body: JSON.stringify({
       description: `ironbrser payload ${id}`,
       public: false,
-      files: {[filename]: {content}}
+      files: body
     })
   });
 
-  return {gistId: gist.id, filename};
+  return {gistId: gist.id, filenames: Object.keys(files)};
 }
 
 async function readPayloadGist(gistId, filename) {

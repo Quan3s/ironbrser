@@ -5,8 +5,15 @@ Server-side companion for [IronBrew3](https://github.com/Quan3s/ironbrew3).
 It turns a purely static obfuscator into a small build service:
 
 - **Server-held payload** - the obfuscated VM is split; the loader embeds one
-  part and fetches the other from this server at runtime. An offline dump of the
+  part and fetches the rest from this server in ordered chunks at runtime.
+  Chunk tokens are HMAC-derived by the server, each chunk has a replay limit,
+  and an optional proof-of-work is required per request. An offline dump of the
   loader is not enough to run or analyse the script.
+- **Encrypted at rest** - payload chunks are AES-256-GCM encrypted with a key
+  derived from the server secret and the build id, so leaked Gists/files are
+  useless without the server.
+- **Head binding** - the server only releases chunks if the checksum of the
+  embedded head matches, so patching the loader head breaks payload delivery.
 - **Kill switch** - a build can be disabled (or a license key revoked) after it
   has been distributed.
 - **Per-request randomization** - every build runs IronBrew3 with a fresh random
@@ -101,6 +108,10 @@ docker run -p 8080:8080 -e ADMIN_TOKEN=change-me -v "$PWD/data:/data" ironbrser
 | `IB3_REPO` | `Quan3s/ironbrew3` | Release source for auto-download |
 | `PAYLOAD_STORAGE` | `local` | `local` or `gist` |
 | `GITHUB_TOKEN` | empty | Needed for Gist storage |
+| `PAYLOAD_SECRET` | auto | Master secret for payload encryption (set it in production) |
+| `CHUNK_COUNT` | `4` | Number of server-held payload chunks |
+| `CHUNK_REPLAYS` | `2` | Allowed fetches per chunk before it is consumed |
+| `POW_BITS` | `10` | Proof-of-work difficulty per chunk (0 disables) |
 | `REQUIRE_KEY` | `true` | Require a license key for builds |
 | `MAX_BUILDS_PER_KEY` | `100` | Default per-key build limit |
 | `DEFAULT_KEY_DAYS` | `0` | Default key lifetime (0 = never) |
@@ -109,8 +120,20 @@ docker run -p 8080:8080 -e ADMIN_TOKEN=change-me -v "$PWD/data:/data" ironbrser
 
 ## Security model
 
-This raises cost; it is not DRM. A determined user can fetch the payload once
-while it is valid, or patch the loader. The kill switch only affects future
-fetches. Use HTTPS (`PUBLIC_URL`), keep `ADMIN_TOKEN` secret, and rotate keys if
-a loader leaks. For real isolation, store more of the VM server-side and keep
-the client stub minimal.
+The payload is encrypted at rest, released in order, bound to the loader head,
+gated by license state, rate-limited per chunk and optionally protected by
+proof-of-work. This raises the cost of dumping and replaying a build; it is not
+DRM. A user who runs the loader while it is valid can still dump the assembled
+code from memory, and the kill switch only affects future fetches. Use HTTPS,
+keep `ADMIN_TOKEN` and `PAYLOAD_SECRET` secret, and rotate keys if a loader
+leaks.
+
+## Tests
+
+```bash
+node --test
+```
+
+The suite starts the server in-process with a fake IronBrew3 binary and covers
+payload encryption, chunk ordering/replay limits, kill switch, license checks,
+the loader running end-to-end, checksum and proof-of-work.

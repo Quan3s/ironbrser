@@ -9,6 +9,8 @@ const {Store} = require('./store');
 const {build} = require('./builder');
 const {buildLoader} = require('./loader');
 const {createPayloadGist, readPayloadGist, deletePayloadGist} = require('./gist');
+const {getSecret, encrypt, decrypt, chunkToken} = require('./crypto');
+const {checksum, validPow} = require('./checksum');
 
 function sendJson(res, status, body) {
   const data = JSON.stringify(body, null, 2);
@@ -65,32 +67,52 @@ function publicBuild(record) {
     storage: record.storage,
     totalBytes: record.totalBytes,
     headBytes: record.headBytes,
-    tailBytes: record.tailBytes
+    tailBytes: record.tailBytes,
+    chunkCount: record.chunkCount,
+    servedChunks: record.servedChunks,
+    chunkFetches: record.chunkFetches
   };
 }
 
 function createServer({binary}) {
   const store = new Store(config.dataDir);
+  const secret = getSecret(config.dataDir);
   const payloadDir = path.join(config.dataDir, 'payloads');
   fs.mkdirSync(payloadDir, {recursive: true});
 
-  async function savePayload(id, content) {
+  async function saveChunks(id, chunks) {
+    const encrypted = chunks.map((content, index) => encrypt(secret, `${id}:${index}`, content));
+
     if (config.payloadStorage === 'gist') {
-      const gist = await createPayloadGist(id, content);
-      return {storage: 'gist', gistId: gist.gistId, gistFile: gist.filename};
+      const files = {};
+      encrypted.forEach((content, index) => {
+        files[`${id}-${index}.lua`] = content;
+      });
+
+      const gist = await createPayloadGist(id, files);
+      return {storage: 'gist', gistId: gist.gistId, chunks: JSON.stringify(gist.filenames)};
     }
 
-    const file = path.join(payloadDir, id + '.lua');
-    fs.writeFileSync(file, content, 'latin1');
-    return {storage: 'local', file};
+    const files = encrypted.map((content, index) => {
+      const file = path.join(payloadDir, `${id}-${index}.payload`);
+      fs.writeFileSync(file, content, 'utf8');
+      return file;
+    });
+
+    return {storage: 'local', chunks: JSON.stringify(files)};
   }
 
-  async function loadPayload(record) {
-    if (record.storage === 'gist') {
-      return readPayloadGist(record.gistId, record.gistFile);
-    }
+  async function loadChunk(record, index) {
+    const files = JSON.parse(record.chunks || '[]');
+    const reference = files[index];
 
-    return fs.readFileSync(record.file, 'latin1');
+    if (!reference) throw new Error('missing chunk ' + index);
+
+    const encrypted = record.storage === 'gist'
+      ? await readPayloadGist(record.gistId, reference)
+      : fs.readFileSync(reference, 'utf8');
+
+    return decrypt(secret, `${record.id}:${index}`, encrypted);
   }
 
   async function removePayload(record) {
@@ -102,8 +124,10 @@ function createServer({binary}) {
       } catch (error) {
         console.error('[gist] delete failed:', error.message);
       }
-    } else if (record.file && fs.existsSync(record.file)) {
-      fs.unlinkSync(record.file);
+    } else {
+      for (const file of JSON.parse(record.chunks || '[]')) {
+        if (fs.existsSync(file)) fs.unlinkSync(file);
+      }
     }
   }
 
@@ -155,15 +179,22 @@ function createServer({binary}) {
 
       const head = result.source.slice(0, split);
       const tail = result.source.slice(split);
+      const headChecksum = checksum(head);
+
+      const chunkCount = Math.min(config.chunkCount, Math.max(1, tail.length));
+      const chunkSize = Math.ceil(tail.length / chunkCount);
+      const chunks = [];
+
+      for (let i = 0; i < chunkCount; i++) {
+        chunks.push(tail.slice(i * chunkSize, Math.min(tail.length, (i + 1) * chunkSize)));
+      }
 
       const id = crypto.randomBytes(9).toString('hex');
-      const accessToken = crypto.randomBytes(18).toString('base64url');
-      const stored = await savePayload(id, tail);
+      const stored = await saveChunks(id, chunks);
 
       const record = {
         id,
         key: keyRecord ? keyRecord.key : null,
-        accessToken,
         createdAt: new Date().toISOString(),
         enabled: true,
         seed: result.seed,
@@ -171,6 +202,10 @@ function createServer({binary}) {
         totalBytes: result.source.length,
         headBytes: head.length,
         tailBytes: tail.length,
+        headChecksum,
+        chunkCount,
+        servedChunks: 0,
+        chunkFetches: 0,
         ...stored
       };
 
@@ -181,33 +216,82 @@ function createServer({binary}) {
         buildId: id,
         seed: result.seed,
         watermark: result.watermark,
+        headChecksum,
+        chunkCount,
+        powBits: config.powBits,
         sizes: {total: result.source.length, head: head.length, tail: tail.length},
-        loader: buildLoader({head, buildId: id, accessToken, baseUrl: origin(req)})
+        loader: buildLoader({
+          head,
+          buildId: id,
+          baseUrl: origin(req),
+          initialToken: chunkToken(secret, id, 0),
+          powBits: config.powBits
+        })
       });
     }
 
-    // ---- payload fetch (used by the loader at runtime) ----
+    // ---- payload chunks (used by the loader at runtime) ----
     if (req.method === 'GET' && parts[0] === 'api' && parts[1] === 'payload' && parts[2]) {
       const record = store.getBuild(parts[2]);
 
       if (!record) return sendJson(res, 404, {error: 'unknown build'});
       if (!record.enabled) return sendJson(res, 403, {error: 'build disabled'});
 
-      if (url.searchParams.get('token') !== record.accessToken) {
-        return sendJson(res, 403, {error: 'invalid token'});
-      }
-
       if (record.key) {
-        const usable = store.keyIsUsable(store.getKey(record.key));
+        const usable = store.keyIsActive(store.getKey(record.key));
         if (!usable.ok) return sendJson(res, 403, {error: usable.reason});
       }
 
-      const payload = await loadPayload(record);
+      if (record.headChecksum != null &&
+          String(record.headChecksum) !== url.searchParams.get('h')) {
+        return sendJson(res, 403, {error: 'head checksum mismatch'});
+      }
+
+      const token = url.searchParams.get('token') || '';
+      const nonce = url.searchParams.get('n') || '0';
+
+      if (!validPow(token, nonce, config.powBits)) {
+        return sendJson(res, 403, {error: 'invalid proof of work'});
+      }
+
+      let index = -1;
+      for (let i = 0; i < record.chunkCount; i++) {
+        if (token === chunkToken(secret, record.id, i)) {
+          index = i;
+          break;
+        }
+      }
+
+      if (index < 0) return sendJson(res, 403, {error: 'invalid chunk token'});
+
+      const served = record.servedChunks || 0;
+      const fetches = record.chunkFetches || 0;
+
+      if (index < served) return sendJson(res, 403, {error: 'chunk already consumed'});
+      if (index > served + 1) return sendJson(res, 403, {error: 'chunks must be fetched in order'});
+
+      if (index === served) {
+        if (fetches + 1 > config.chunkReplays) {
+          return sendJson(res, 403, {error: 'chunk replay limit reached'});
+        }
+        store.updateBuild(record.id, {chunkFetches: fetches + 1});
+      } else {
+        if (fetches === 0) {
+          return sendJson(res, 403, {error: 'previous chunk not fetched'});
+        }
+        store.updateBuild(record.id, {servedChunks: index, chunkFetches: 1});
+      }
+
+      const chunk = await loadChunk(record, index);
+      const done = index === record.chunkCount - 1;
+      const nextToken = done ? '' : chunkToken(secret, record.id, index + 1);
+
       res.writeHead(200, {
-        'content-type': 'text/plain; charset=latin1',
+        'content-type': 'application/octet-stream',
         'cache-control': 'no-store'
       });
-      return res.end(Buffer.from(payload, 'latin1'));
+      res.write(Buffer.from(nextToken + '\n' + (done ? '1' : '0') + '\n', 'latin1'));
+      return res.end(Buffer.from(chunk, 'latin1'));
     }
 
     // ---- admin API ----
@@ -261,8 +345,22 @@ function createServer({binary}) {
           return sendJson(res, 200, {builds: store.listBuilds().map(publicBuild)});
         }
 
-        if (parts[2] && req.method === 'POST' && (parts[3] === 'disable' || parts[3] === 'enable')) {
-          const record = store.updateBuild(parts[2], {enabled: parts[3] === 'enable'});
+        if (parts[2] && req.method === 'POST' && parts[3] === 'disable') {
+          const record = store.updateBuild(parts[2], {enabled: false});
+          return record
+            ? sendJson(res, 200, {build: publicBuild(record)})
+            : sendJson(res, 404, {error: 'not found'});
+        }
+
+        if (parts[2] && req.method === 'POST' && parts[3] === 'enable') {
+          const record = store.updateBuild(parts[2], {enabled: true});
+          return record
+            ? sendJson(res, 200, {build: publicBuild(record)})
+            : sendJson(res, 404, {error: 'not found'});
+        }
+
+        if (parts[2] && req.method === 'POST' && parts[3] === 'reset') {
+          const record = store.updateBuild(parts[2], {servedChunks: 0, chunkFetches: 0});
           return record
             ? sendJson(res, 200, {build: publicBuild(record)})
             : sendJson(res, 404, {error: 'not found'});

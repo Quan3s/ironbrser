@@ -6,10 +6,11 @@
   "main": "start.js",
   "scripts": {
     "start": "node start.js",
-    "fetch-binary": "node scripts/fetch-binary.js"
+    "fetch-binary": "node scripts/fetch-binary.js",
+    "test": "node --test"
   },
   "engines": {
-    "node": ">=18"
+    "node": ">=22"
   },
   "license": "MIT"
 }
