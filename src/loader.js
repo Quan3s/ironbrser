@@ -58,6 +58,14 @@ if debug and debug.getinfo then
   local info = debug.getinfo(compile, "S")
   if info and info.what ~= "C" then error("bad environment") end
   if debug.gethook and debug.gethook() then error("bad environment") end
+
+  local guarded = {pcall, error, getfenv, setfenv, string.dump}
+  for i = 1, #guarded do
+    if guarded[i] then
+      local g = debug.getinfo(guarded[i], "S")
+      if g and g.what ~= "C" then error("bad environment") end
+    end
+  end
 end
 
 local http
